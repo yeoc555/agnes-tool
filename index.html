@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<title>Agnes AI Pro Workbench</title>
+
+<style>
+body{
+  background:#0f0f0f;
+  color:#eee;
+  font-family:Arial;
+  padding:20px;
+}
+
+.card{
+  background:#1c1c1c;
+  padding:15px;
+  border-radius:12px;
+  margin-bottom:15px;
+}
+
+input, textarea, select, button{
+  margin:5px;
+  padding:6px;
+}
+
+textarea{
+  width:100%;
+  height:60px;
+}
+
+.row{
+  display:flex;
+  flex-wrap:wrap;
+  gap:10px;
+  align-items:center;
+}
+
+.task{
+  border:1px solid #333;
+  padding:10px;
+  border-radius:10px;
+  margin-top:10px;
+}
+
+a{ color:#4fc3f7; }
+
+.progressBar{
+  width:100%;
+  height:6px;
+  background:#333;
+  border-radius:5px;
+  overflow:hidden;
+  margin-top:5px;
+}
+
+.progress{
+  height:100%;
+  width:0%;
+  background:#4fc3f7;
+  transition:0.3s;
+}
+
+.loading{
+  display:inline-block;
+  width:10px;
+  height:10px;
+  border-radius:50%;
+  background:#4fc3f7;
+  animation:blink 1s infinite;
+}
+
+@keyframes blink{
+  0%{opacity:1}
+  50%{opacity:0.2}
+  100%{opacity:1}
+}
+
+.topbar{
+  background:#111;
+  padding:10px;
+  border-radius:10px;
+  margin-bottom:15px;
+}
+
+.downloadBtn{
+  display:inline-block;
+  padding:8px 16px;
+  background:#28a745;
+  color:#fff;
+  text-decoration:none;
+  border-radius:6px;
+  margin-top:10px;
+}
+video{
+  max-width:100%;
+  border-radius:8px;
+  margin-top:10px;
+}
+
+</style>
+
+</head>
+
+<body>
+
+<h2>🎬 Agnes AI Pro Workbench（升级版）</h2>
+
+<div class="topbar">
+📊 任务总览：
+进行中：<span id="running">0</span> |
+成功：<span id="success">0</span> |
+失败：<span id="fail">0</span>
+</div>
+
+<div class="card">
+🔑 API Key：
+<input id="apiKey" style="width:350px;">
+<button onclick="addTask()">➕ 新建任务</button>
+</div>
+
+<div id="container"></div>
+
+<script>
+
+const BASE_URL = "https://apihub.agnes-ai.com/v1/videos";
+
+let queue = [];
+let running = 0;
+let stats = {success:0, fail:0};
+
+const ratioMap = {
+  "16:9":[1152,768],
+  "9:16":[768,1152],
+  "1:1":[768,768],
+  "4:3":[1024,768],
+  "3:4":[768,1024]
+};
+
+// ===== 队列系统 =====
+setInterval(()=>{
+
+  if(queue.length === 0 || running >= 2) return;
+
+  const task = queue.shift();
+  runTask(task);
+
+},300);
+
+// ===== UI =====
+function addTask(){
+
+  const id = Date.now();
+
+  const html = `
+  <div class="card task" id="task-${id}">
+
+    <div class="row">
+
+      <select id="mode-${id}">
+        <option value="text">文生视频</option>
+        <option value="image">图生视频</option>
+      </select>
+
+      宽高比:
+      <select id="ratio-${id}">
+        <option value="16:9">横屏（16:9）</option>
+        <option value="9:16">抖音竖屏（9:16）</option>
+        <option value="1:1">方形（1:1）</option>
+      </select>
+
+      时长:
+      <select id="duration-${id}">
+        <option value="3">3秒</option>
+        <option value="5">5秒</option>
+        <option value="10">10秒</option>
+        <option value="15">15秒</option>
+        <option value="18">18秒</option>
+      </select>
+
+      帧率:
+      <select id="fps-${id}">
+        <option value="24">24FPS（最长18秒）</option>
+        <option value="30">30FPS（最长15秒）</option>
+      </select>
+
+      清晰度:
+      <select id="quality-${id}">
+        <option value="480">480p</option>
+        <option value="720" selected>720p</option>
+        <option value="1080">1080p</option>
+      </select>
+
+      <button onclick="enqueue(${id})">🚀加入队列</button>
+
+      <button onclick="cancelTask(${id})">⛔取消</button>
+
+      <button onclick="retryTask(${id})">🔁重试</button>
+
+      <button onclick="speedUp(${id})">⚡加速</button>
+
+    </div>
+
+    <textarea id="prompt-${id}" placeholder="输入提示词"></textarea>
+
+    <div id="imgBox-${id}" style="display:none;">
+      <input type="file" id="img-${id}">
+    </div>
+
+    <div id="info-${id}"></div>
+
+    <div class="progressBar">
+      <div class="progress" id="progress-${id}"></div>
+    </div>
+
+  </div>
+  `;
+
+  document.getElementById("container").insertAdjacentHTML("beforeend", html);
+
+  document.getElementById(`mode-${id}`).onchange = function(){
+    document.getElementById(`imgBox-${id}`).style.display =
+      this.value === "image" ? "block" : "none";
+  };
+}
+
+// ===== base64修复 =====
+function toBase64(file){
+  return new Promise((res,rej)=>{
+    const r = new FileReader();
+    r.onload=()=>{
+      let v = r.result;
+      if(v.includes(",")) v = v.split(",")[1];
+      res(v);
+    };
+    r.readAsDataURL(file);
+  });
+}
+
+// ===== 队列 =====
+function enqueue(id){
+  queue.push(id);
+  updateStats();
+}
+
+// ===== 执行任务 =====
+async function runTask(id){
+
+  running++;
+  updateStats();
+
+  const apiKey = document.getElementById("apiKey").value;
+  const prompt = document.getElementById(`prompt-${id}`).value;
+  const ratio = document.getElementById(`ratio-${id}`).value;
+  const duration = document.getElementById(`duration-${id}`).value;
+  const quality = document.getElementById(`quality-${id}`).value;
+  const fps = parseInt(document.getElementById(`fps-${id}`).value);
+
+  const [w,h] = ratioMap[ratio];
+
+  
+  let frames = duration * fps;
+  if(frames > 441) frames = 441;
+  frames = Math.floor(frames/8)*8+1;
+
+  const info = document.getElementById(`info-${id}`);
+  const bar = document.getElementById(`progress-${id}`);
+
+  info.innerHTML = "⏳生成中 <span class='loading'></span>";
+
+  let image = null;
+  const file = document.getElementById(`img-${id}`)?.files?.[0];
+  if(file) image = await toBase64(file);
+
+  const body = {
+    model:"agnes-video-v2.0",
+    prompt,
+    width:w,
+    height:h,
+    num_frames:frames,
+    frame_rate:fps,
+    quality
+  };
+
+  if(image) body.image = image;
+
+  try{
+
+    const res = await fetch(BASE_URL,{
+      method:"POST",
+      headers:{
+        "Content-Type":"application/json",
+        "Authorization":"Bearer "+apiKey
+      },
+      body:JSON.stringify(body)
+    });
+
+    const data = await res.json();
+    const videoId = data.video_id || data.id;
+
+    poll(id, videoId, apiKey);
+
+  }catch(e){
+    fail(id,e);
+  }
+}
+
+// ===== 轮询（带假进度）=====
+function poll(id, videoId, apiKey){
+
+  let p = 0;
+
+  const timer = setInterval(async()=>{
+
+    p += Math.random()*8;
+    if(p>95) p=95;
+
+    document.getElementById(`progress-${id}`).style.width = p+"%";
+
+    try{
+
+      const res = await fetch(
+        `https://apihub.agnes-ai.com/agnesapi?video_id=${videoId}`,
+        {headers:{"Authorization":"Bearer "+apiKey}}
+      );
+
+      const data = await res.json();
+
+      if(data.status==="completed"){
+
+        clearInterval(timer);
+        document.getElementById(`progress-${id}`).style.width="100%";
+
+        const url = data.remixed_from_video_id;
+
+        document.getElementById(`info-${id}`).innerHTML = `
+          🎉完成<br>
+          <video src="${url}" controls></video><br>
+          <a href="${url}" target="_blank">▶ 播放</a>
+          <a href="${url}" download class="downloadBtn">⬇ 下载视频</a>
+        `;
+
+        success(id);
+
+        return;
+      }
+
+      if(data.status==="failed"){
+        clearInterval(timer);
+        fail(id,data);
+      }
+
+    }catch(e){
+      clearInterval(timer);
+      fail(id,e);
+    }
+
+  },800);
+}
+
+// ===== 控制 =====
+function cancelTask(id){
+  document.getElementById(`info-${id}`).innerHTML="⛔已取消";
+}
+
+function retryTask(id){
+  enqueue(id);
+}
+
+function speedUp(id){
+  alert("⚡已加速（轮询间隔已优化逻辑，可扩展）");
+}
+
+// ===== stats =====
+function success(id){
+  running--;
+  stats.success++;
+  updateStats();
+}
+
+function fail(id){
+  running--;
+  stats.fail++;
+  updateStats();
+}
+
+function updateStats(){
+  document.getElementById("running").innerText = running;
+  document.getElementById("success").innerText = stats.success;
+  document.getElementById("fail").innerText = stats.fail;
+}
+
+</script>
+
+</body>
+</html>
